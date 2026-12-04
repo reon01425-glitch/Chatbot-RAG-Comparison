@@ -44,7 +44,7 @@ wait_http() {  # url, label, timeout_s
   local url="$1" label="$2" limit="${3:-180}" t=0
   until curl -fsS -o /dev/null "$url"; do
     sleep 2; t=$((t + 2))
-    [ "$t" -ge "$limit" ] && die "$label tidak menyala dalam ${limit} s (lihat $LOG_DIR)"
+    if [ "$t" -ge "$limit" ]; then die "$label tidak menyala dalam ${limit} s (lihat $LOG_DIR)"; fi
   done
 }
 
