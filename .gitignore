@@ -211,10 +211,31 @@ __marimo__/
 .venv/
 
 # Large Model Weights & Vector Database
-indo_finetuned_embedding/*.safetensors
-indo_finetuned_embedding/*.bin
+indo_finetuned_embedding*/*.safetensors
+indo_finetuned_embedding*/*.bin
+indo_finetuned_embedding_temp/
 chroma/
+chroma_*/
 checkpoints/
 
-
-
+# Presentation & Paper Drafts
+4-modul-arsitektur.svg
+AGENTS.md
+DSRM-metodologi-penelitian.svg
+FIGURES_MERMAID.md
+IEEE_Conference_Paper_*
+IEEEtran.cls
+SLIDES_PRESENTASI_PAK_INDRA.md
+conference-latex-template*
+conference-template*
+en_page-*.png
+fig*.png
+fig*.svg
+generate_paper.py
+ieee_latex_template/
+make_typst.py
+mermaid-diagram*
+page_*_final.png
+paper_*
+!results/*/paper_tables/
+presentation_pak_indra/

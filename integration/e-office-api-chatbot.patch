@@ -1,0 +1,972 @@
+From f4c2d7e75d3c2ab2f725b69de82f12ae53500890 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 4 Dec 2026 10:38:39 +0700
+Subject: [PATCH] feat(chatbot): rute chat SOP, riwayat, reindex, dan status
+ surat internal
+
+- Model Prisma ChatSession/ChatMessage + migrasi chat_sessions/chat_messages
+- POST /chat, GET /chat/history, GET /chat/sessions (Better Auth)
+- POST /chat/reindex khusus superadmin, diteruskan ke layanan RAG
+- GET /internal/letters/status (X-Service-Token) memakai LetterInstanceService.getTimeline
+- Uji bun dengan Prisma, autentikasi, dan layanan RAG tiruan (14 uji)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016BBQks4Eg4Audamprmxzfo
+---
+ .../20261204000000_chatbot_sop/migration.sql  |  45 ++
+ prisma/schema.prisma                          |  51 +++
+ src/config.ts                                 |   5 +
+ src/routes/chat.ts                            | 109 +++++
+ src/routes/internal/letters.ts                |  32 ++
+ src/services/chatbot.service.ts               | 256 ++++++++++++
+ tests/chatbot.test.ts                         | 385 ++++++++++++++++++
+ 7 files changed, 883 insertions(+)
+ create mode 100644 prisma/migrations/20261204000000_chatbot_sop/migration.sql
+ create mode 100644 src/routes/chat.ts
+ create mode 100644 src/routes/internal/letters.ts
+ create mode 100644 src/services/chatbot.service.ts
+ create mode 100644 tests/chatbot.test.ts
+
+diff --git a/prisma/migrations/20261204000000_chatbot_sop/migration.sql b/prisma/migrations/20261204000000_chatbot_sop/migration.sql
+new file mode 100644
+index 0000000..34abb36
+--- /dev/null
++++ b/prisma/migrations/20261204000000_chatbot_sop/migration.sql
+@@ -0,0 +1,45 @@
++-- Chatbot SOP: tabel percakapan (chat_sessions, chat_messages)
++
++-- CreateEnum
++CREATE TYPE "chat_role" AS ENUM ('USER', 'ASSISTANT');
++
++-- CreateTable
++CREATE TABLE "chat_sessions" (
++    "id" TEXT NOT NULL,
++    "user_id" TEXT NOT NULL,
++    "title" TEXT,
++    "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++    "updated_at" TIMESTAMP(3) NOT NULL,
++
++    CONSTRAINT "chat_sessions_pkey" PRIMARY KEY ("id")
++);
++
++-- CreateTable
++CREATE TABLE "chat_messages" (
++    "id" TEXT NOT NULL,
++    "session_id" TEXT NOT NULL,
++    "role" "chat_role" NOT NULL,
++    "content" TEXT NOT NULL,
++    "sop_id" TEXT,
++    "route" TEXT,
++    "sources" JSONB,
++    "latency_ms" INTEGER,
++    "rag_latency_ms" INTEGER,
++    "prompt_tokens" INTEGER,
++    "completion_tokens" INTEGER,
++    "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++
++    CONSTRAINT "chat_messages_pkey" PRIMARY KEY ("id")
++);
++
++-- CreateIndex
++CREATE INDEX "chat_sessions_user_id_created_at_idx" ON "chat_sessions"("user_id", "created_at");
++
++-- CreateIndex
++CREATE INDEX "chat_messages_session_id_created_at_idx" ON "chat_messages"("session_id", "created_at");
++
++-- AddForeignKey
++ALTER TABLE "chat_sessions" ADD CONSTRAINT "chat_sessions_user_id_fkey" FOREIGN KEY ("user_id") REFERENCES "user"("id") ON DELETE CASCADE ON UPDATE CASCADE;
++
++-- AddForeignKey
++ALTER TABLE "chat_messages" ADD CONSTRAINT "chat_messages_session_id_fkey" FOREIGN KEY ("session_id") REFERENCES "chat_sessions"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+diff --git a/prisma/schema.prisma b/prisma/schema.prisma
+index e38bd6b..26fa92f 100644
+--- a/prisma/schema.prisma
++++ b/prisma/schema.prisma
+@@ -164,6 +164,9 @@ model User {
+   signatures      Signature[]
+   notifications   Notification[]
+ 
++  // Chatbot SOP
++  chatSessions ChatSession[]
++
+   createdAt DateTime? @default(now())
+   updatedAt DateTime? @updatedAt
+   deletedAt DateTime?
+@@ -460,6 +463,54 @@ model Notification {
+   @@map("notification")
+ }
+ 
++// ─── Chatbot SOP (Process-Aware Workflow GraphRAG) ─────────────────────────
++// Percakapan disimpan per sesi milik pengguna. Pesan asisten menyimpan SOP terpilih,
++// jenis rute (procedure/status/refuse/error), sumber, dan data kinerja untuk evaluasi.
++
++enum ChatRole {
++  USER
++  ASSISTANT
++
++  @@map("chat_role")
++}
++
++model ChatSession {
++  id     String  @id @default(cuid())
++  userId String  @map("user_id")
++  user   User    @relation(fields: [userId], references: [id], onDelete: Cascade)
++  title  String?
++
++  messages ChatMessage[]
++
++  createdAt DateTime @default(now()) @map("created_at")
++  updatedAt DateTime @updatedAt @map("updated_at")
++
++  @@index([userId, createdAt])
++  @@map("chat_sessions")
++}
++
++model ChatMessage {
++  id        String      @id @default(cuid())
++  sessionId String      @map("session_id")
++  session   ChatSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
++
++  role    ChatRole
++  content String
++
++  sopId            String? @map("sop_id")
++  route            String?
++  sources          Json?
++  latencyMs        Int?    @map("latency_ms")
++  ragLatencyMs     Int?    @map("rag_latency_ms")
++  promptTokens     Int?    @map("prompt_tokens")
++  completionTokens Int?    @map("completion_tokens")
++
++  createdAt DateTime @default(now()) @map("created_at")
++
++  @@index([sessionId, createdAt])
++  @@map("chat_messages")
++}
++
+ enum NotificationType {
+   LETTER_SUBMITTED        // Mahasiswa submitted a letter
+   NEEDS_VERIFICATION      // SA needs to verify
+diff --git a/src/config.ts b/src/config.ts
+index 632f6b1..ed70ce9 100644
+--- a/src/config.ts
++++ b/src/config.ts
+@@ -25,4 +25,9 @@ export const config = {
+ 	SMTP_USER: env.get("SMTP_USER").default("eofficefsm@gmail.com").asString(),
+ 	SMTP_PASS: env.get("SMTP_PASS").default("").asString(),
+ 	SMTP_FROM: env.get("SMTP_FROM").default("E-Office FSM <eofficefsm@gmail.com>").asString(),
++
++	// Chatbot SOP (layanan RAG FastAPI + LangGraph)
++	RAG_SERVICE_URL: env.get("RAG_SERVICE_URL").default("http://127.0.0.1:8001").asString(),
++	CHATBOT_SERVICE_TOKEN: env.get("CHATBOT_SERVICE_TOKEN").default("dev-chatbot-token").asString(),
++	RAG_TIMEOUT_MS: env.get("RAG_TIMEOUT_MS").default(120000).asIntPositive(),
+ };
+diff --git a/src/routes/chat.ts b/src/routes/chat.ts
+new file mode 100644
+index 0000000..3b81eaa
+--- /dev/null
++++ b/src/routes/chat.ts
+@@ -0,0 +1,109 @@
++// Rute chatbot SOP untuk pengguna E-Office yang sudah masuk (Better Auth).
++//   POST /chat          kirim pertanyaan, terima jawaban + sumber SOP
++//   GET  /chat/history  riwayat sesi (terbaru, atau ?sessionId=)
++//   GET  /chat/sessions daftar sesi milik pengguna
++//   POST /chat/reindex  khusus superadmin: bangun ulang graf + indeks di layanan RAG
++import { authGuardPlugin, requireRole } from "@backend/middlewares/auth.ts";
++import {
++	ChatbotService,
++	ChatSessionNotFoundError,
++	callRag,
++	RagUnavailableError,
++} from "@backend/services/chatbot.service.ts";
++import { Elysia, t } from "elysia";
++
++export default new Elysia()
++	.use(authGuardPlugin)
++	.post(
++		"/",
++		async ({ body, user, status }) => {
++			const message = body.message.trim();
++			if (!message) {
++				return status(422, {
++					success: false,
++					message: "Pertanyaan tidak boleh kosong",
++				});
++			}
++			try {
++				const data = await ChatbotService.ask(user.id, message, body.sessionId);
++				return { success: true, data };
++			} catch (error) {
++				if (error instanceof ChatSessionNotFoundError) {
++					return status(404, { success: false, message: error.message });
++				}
++				if (error instanceof RagUnavailableError) {
++					return status(503, {
++						success: false,
++						message: error.message,
++						data: { sessionId: error.sessionId, messageId: error.messageId },
++					});
++				}
++				throw error;
++			}
++		},
++		{
++			body: t.Object({
++				message: t.String({ minLength: 1, maxLength: 1000 }),
++				sessionId: t.Optional(t.String()),
++			}),
++			detail: { tags: ["Chatbot"], summary: "Kirim pertanyaan ke chatbot SOP" },
++		},
++	)
++	.get(
++		"/history",
++		async ({ query, user, status }) => {
++			try {
++				return {
++					success: true,
++					data: await ChatbotService.history(user.id, query.sessionId),
++				};
++			} catch (error) {
++				if (error instanceof ChatSessionNotFoundError) {
++					return status(404, { success: false, message: error.message });
++				}
++				throw error;
++			}
++		},
++		{
++			query: t.Object({ sessionId: t.Optional(t.String()) }),
++			detail: { tags: ["Chatbot"], summary: "Riwayat percakapan pengguna" },
++		},
++	)
++	.get(
++		"/sessions",
++		async ({ user }) => ({
++			success: true,
++			data: await ChatbotService.sessions(user.id),
++		}),
++		{
++			detail: { tags: ["Chatbot"], summary: "Daftar sesi percakapan pengguna" },
++		},
++	)
++	.post(
++		"/reindex",
++		async ({ body, status }) => {
++			try {
++				return {
++					success: true,
++					data: await callRag("/rag/reindex", {
++						aliases: body.aliases ?? null,
++					}),
++				};
++			} catch (error) {
++				return status(502, {
++					success: false,
++					message: error instanceof Error ? error.message : "Reindex gagal",
++				});
++			}
++		},
++		{
++			...requireRole("superadmin"),
++			body: t.Object({
++				aliases: t.Optional(t.Record(t.String(), t.Array(t.String()))),
++			}),
++			detail: {
++				tags: ["Chatbot"],
++				summary: "Bangun ulang graf alur kerja dan indeks (superadmin)",
++			},
++		},
++	);
+diff --git a/src/routes/internal/letters.ts b/src/routes/internal/letters.ts
+new file mode 100644
+index 0000000..ebe39f1
+--- /dev/null
++++ b/src/routes/internal/letters.ts
+@@ -0,0 +1,32 @@
++// Endpoint internal untuk layanan RAG (simpul fetch_status), bukan untuk peramban.
++//   GET /internal/letters/status?userId=...  (header X-Service-Token)
++// userId selalu dikirim backend dari sesi pengguna yang bertanya, sehingga layanan RAG
++// hanya pernah menerima surat milik penanya.
++import {
++	ChatbotService,
++	isValidServiceToken,
++} from "@backend/services/chatbot.service.ts";
++import { Elysia, t } from "elysia";
++
++export default new Elysia().get(
++	"/status",
++	async ({ query }) => ({
++		success: true,
++		data: await ChatbotService.letterStatus(query.userId),
++	}),
++	{
++		beforeHandle({ headers, status }) {
++			if (!isValidServiceToken(headers["x-service-token"])) {
++				return status(401, {
++					success: false,
++					message: "Token layanan tidak valid",
++				});
++			}
++		},
++		query: t.Object({ userId: t.String({ minLength: 1 }) }),
++		detail: {
++			tags: ["Chatbot"],
++			summary: "Status surat milik pengguna (internal, layanan RAG)",
++		},
++	},
++);
+diff --git a/src/services/chatbot.service.ts b/src/services/chatbot.service.ts
+new file mode 100644
+index 0000000..110056f
+--- /dev/null
++++ b/src/services/chatbot.service.ts
+@@ -0,0 +1,256 @@
++// Chatbot SOP: penghubung backend E-Office dengan layanan RAG (FastAPI + LangGraph).
++// - Menyimpan setiap pertanyaan dan jawaban ke chat_sessions / chat_messages.
++// - Meneruskan pertanyaan beserta user_id dari sesi Better Auth ke POST /rag/answer.
++// - Menyusun data status surat untuk endpoint internal yang dipanggil layanan RAG.
++
++import { config } from "@backend/config.ts";
++import { Prisma } from "@backend/db/index.ts";
++import { LetterInstanceService } from "@backend/services/database_models/letterInstance.service.ts";
++import { timingSafeEqual } from "crypto";
++
++export const CHAT_UNAVAILABLE_MESSAGE =
++	"Maaf, layanan chatbot sedang tidak tersedia. Silakan coba lagi beberapa saat lagi.";
++
++export class ChatSessionNotFoundError extends Error {
++	constructor() {
++		super("Sesi percakapan tidak ditemukan");
++	}
++}
++
++export class RagUnavailableError extends Error {
++	constructor(
++		message: string,
++		public sessionId: string,
++		public messageId: string,
++	) {
++		super(message);
++	}
++}
++
++export interface RagSource {
++	kind: string;
++	title: string;
++	file?: string | null;
++	page?: number | null;
++	similarity?: number | null;
++	sop_id?: string | null;
++	letter_id?: string | null;
++}
++
++export interface RagAnswer {
++	answer: string;
++	route: "procedure" | "status";
++	sop_id?: string | null;
++	sop_title?: string | null;
++	refused?: boolean;
++	sources?: RagSource[];
++	prompt_tokens?: number;
++	completion_tokens?: number;
++	latency_ms: number;
++}
++
++/** Perbandingan token layanan dengan waktu konstan. */
++export function isValidServiceToken(token: string | undefined | null): boolean {
++	if (!token) return false;
++	const a = Buffer.from(token);
++	const b = Buffer.from(config.CHATBOT_SERVICE_TOKEN);
++	return a.length === b.length && timingSafeEqual(a, b);
++}
++
++export async function callRag<T>(path: string, body: unknown): Promise<T> {
++	const res = await fetch(
++		`${config.RAG_SERVICE_URL.replace(/\/$/, "")}${path}`,
++		{
++			method: "POST",
++			headers: {
++				"Content-Type": "application/json",
++				"X-Service-Token": config.CHATBOT_SERVICE_TOKEN,
++			},
++			body: JSON.stringify(body),
++			signal: AbortSignal.timeout(config.RAG_TIMEOUT_MS),
++		},
++	);
++	if (!res.ok) {
++		const detail = await res.text().catch(() => "");
++		throw new Error(
++			`Layanan RAG ${path} mengembalikan ${res.status}: ${detail.slice(0, 300)}`,
++		);
++	}
++	return (await res.json()) as T;
++}
++
++function toMessageDto(m: {
++	id: string;
++	role: string;
++	content: string;
++	sopId: string | null;
++	route: string | null;
++	sources: unknown;
++	latencyMs: number | null;
++	createdAt: Date;
++}) {
++	return {
++		id: m.id,
++		role: m.role === "USER" ? "user" : "assistant",
++		content: m.content,
++		sopId: m.sopId,
++		route: m.route,
++		sources: (m.sources as RagSource[] | null) ?? [],
++		latencyMs: m.latencyMs,
++		createdAt: m.createdAt,
++	};
++}
++
++// Status surat yang ditampilkan sama dengan GET /letter/ak006/my: revisi dari MTU/UPA
++// yang belum ditanggapi ditampilkan sebagai REVISION.
++function displayStatus(letter: {
++	status: string;
++	currentStep: number;
++	approvalSteps?: { stepNumber: number; status: string }[];
++}) {
++	const steps = letter.approvalSteps ?? [];
++	const hasRevision = steps.some(
++		(s) => s.stepNumber > 1 && s.status === "REVISION",
++	);
++	const hasPendingStep1 = steps.some(
++		(s) => s.stepNumber === 1 && s.status === "PENDING",
++	);
++	if (hasRevision && letter.currentStep === 1 && !hasPendingStep1)
++		return "REVISION";
++	return letter.status;
++}
++
++export abstract class ChatbotService {
++	static async ask(userId: string, message: string, sessionId?: string) {
++		const started = performance.now();
++
++		let session = sessionId
++			? await Prisma.chatSession.findFirst({ where: { id: sessionId, userId } })
++			: null;
++		if (sessionId && !session) throw new ChatSessionNotFoundError();
++		if (!session) {
++			session = await Prisma.chatSession.create({
++				data: { userId, title: message.slice(0, 80) },
++			});
++		}
++
++		const userMessage = await Prisma.chatMessage.create({
++			data: { sessionId: session.id, role: "USER", content: message },
++		});
++
++		let rag: RagAnswer;
++		try {
++			rag = await callRag<RagAnswer>("/rag/answer", {
++				question: message,
++				user_id: userId,
++				session_id: session.id,
++			});
++		} catch (error) {
++			const failed = await Prisma.chatMessage.create({
++				data: {
++					sessionId: session.id,
++					role: "ASSISTANT",
++					content: CHAT_UNAVAILABLE_MESSAGE,
++					route: "error",
++					latencyMs: Math.round(performance.now() - started),
++				},
++			});
++			console.error("[chatbot] RAG gagal:", error);
++			throw new RagUnavailableError(
++				CHAT_UNAVAILABLE_MESSAGE,
++				session.id,
++				failed.id,
++			);
++		}
++
++		const latencyMs = Math.round(performance.now() - started);
++		const assistant = await Prisma.chatMessage.create({
++			data: {
++				sessionId: session.id,
++				role: "ASSISTANT",
++				content: rag.answer,
++				sopId: rag.sop_id ?? null,
++				route: rag.refused ? "refuse" : rag.route,
++				sources: (rag.sources ?? []) as object[],
++				latencyMs,
++				ragLatencyMs: Math.round(rag.latency_ms),
++				promptTokens: rag.prompt_tokens ?? 0,
++				completionTokens: rag.completion_tokens ?? 0,
++			},
++		});
++		await Prisma.chatSession.update({
++			where: { id: session.id },
++			data: { updatedAt: new Date() },
++		});
++
++		return {
++			sessionId: session.id,
++			question: toMessageDto(userMessage),
++			answer: { ...toMessageDto(assistant), sopTitle: rag.sop_title ?? null },
++		};
++	}
++
++	/** Riwayat satu sesi milik pengguna; tanpa sessionId dipakai sesi terbaru. */
++	static async history(userId: string, sessionId?: string) {
++		const session = sessionId
++			? await Prisma.chatSession.findFirst({ where: { id: sessionId, userId } })
++			: await Prisma.chatSession.findFirst({
++					where: { userId },
++					orderBy: { updatedAt: "desc" },
++				});
++		if (sessionId && !session) throw new ChatSessionNotFoundError();
++		if (!session) return { session: null, messages: [] };
++
++		const messages = await Prisma.chatMessage.findMany({
++			where: { sessionId: session.id },
++			orderBy: { createdAt: "asc" },
++		});
++		return {
++			session: {
++				id: session.id,
++				title: session.title,
++				createdAt: session.createdAt,
++			},
++			messages: messages.map(toMessageDto),
++		};
++	}
++
++	static async sessions(userId: string) {
++		const rows = await Prisma.chatSession.findMany({
++			where: { userId },
++			orderBy: { updatedAt: "desc" },
++			take: 20,
++			include: { _count: { select: { messages: true } } },
++		});
++		return rows.map((s) => ({
++			id: s.id,
++			title: s.title,
++			updatedAt: s.updatedAt,
++			messageCount: s._count.messages,
++		}));
++	}
++
++	/** Data status surat milik userId (maks. 5 terbaru) untuk simpul fetch_status. */
++	static async letterStatus(userId: string, limit = 5) {
++		const letters = (await LetterInstanceService.getByCreator(userId)).slice(
++			0,
++			limit,
++		);
++		return Promise.all(
++			letters.map(async (letter) => {
++				const timeline = await LetterInstanceService.getTimeline(letter.id);
++				return {
++					id: letter.id,
++					letterType: letter.letterType?.name ?? null,
++					letterTypeDescription: letter.letterType?.description ?? null,
++					status: displayStatus(letter),
++					currentStep: letter.currentStep,
++					letterNumber: letter.letterNumber ?? null,
++					createdAt: letter.createdAt,
++					updatedAt: letter.updatedAt,
++					timeline: timeline?.timeline ?? [],
++				};
++			}),
++		);
++	}
++}
+diff --git a/tests/chatbot.test.ts b/tests/chatbot.test.ts
+new file mode 100644
+index 0000000..d676e04
+--- /dev/null
++++ b/tests/chatbot.test.ts
+@@ -0,0 +1,385 @@
++// biome-ignore-all lint/suspicious/noExplicitAny: test doubles meniru bentuk Prisma secara longgar
++// Pengujian rute chatbot dengan Prisma, autentikasi, dan layanan RAG tiruan.
++// Jalankan: DATABASE_URL=postgresql://x@localhost/x bun test tests/chatbot.test.ts
++import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
++import { Elysia } from "elysia";
++
++// ---------------------------------------------------------------- layanan RAG tiruan
++const ragCalls: any[] = [];
++let ragMode: "ok" | "down" = "ok";
++const rag = Bun.serve({
++	port: 0,
++	async fetch(req) {
++		const url = new URL(req.url);
++		if (req.headers.get("x-service-token") !== "tok-uji")
++			return new Response("no", { status: 401 });
++		const body = await req.json();
++		ragCalls.push({ path: url.pathname, body });
++		if (ragMode === "down") return new Response("ollama mati", { status: 503 });
++		if (url.pathname === "/rag/reindex")
++			return Response.json({ status: "ok", alias_overrides: body.aliases });
++		return Response.json({
++			answer: `jawaban untuk: ${body.question}`,
++			route: "procedure",
++			sop_id: "SOP_LEGALISIR",
++			sop_title: "Legalisir Ijazah dan Transkrip",
++			refused: false,
++			sources: [
++				{
++					kind: "workflow",
++					title: "Legalisir Ijazah dan Transkrip",
++					file: "SOP_Legalisir_Ijazah_Dan_Transkrip.pdf",
++				},
++			],
++			prompt_tokens: 900,
++			completion_tokens: 120,
++			latency_ms: 4321.5,
++		});
++	},
++});
++process.env.RAG_SERVICE_URL = `http://127.0.0.1:${rag.port}`;
++process.env.CHATBOT_SERVICE_TOKEN = "tok-uji";
++process.env.DATABASE_URL ??= "postgresql://x@localhost/x";
++
++// ---------------------------------------------------------------- Prisma tiruan (in-memory)
++let seq = 0;
++const id = () => `id${++seq}`;
++const db = { sessions: [] as any[], messages: [] as any[] };
++const match = (row: any, where: any = {}) =>
++	Object.entries(where).every(([k, v]) => row[k] === v);
++const order = (rows: any[], orderBy?: any) => {
++	if (!orderBy) return rows;
++	const [[k, dir]] = Object.entries(orderBy) as [string, string][];
++	return [...rows].sort(
++		(a, b) =>
++			(a[k] < b[k] ? -1 : a[k] > b[k] ? 1 : 0) * (dir === "desc" ? -1 : 1),
++	);
++};
++let clock = 1_700_000_000_000;
++const now = () => new Date(clock++);
++const fakePrisma = {
++	chatSession: {
++		findFirst: async ({ where, orderBy }: any) =>
++			order(
++				db.sessions.filter((r) => match(r, where)),
++				orderBy,
++			)[0] ?? null,
++		findMany: async ({ where, orderBy, take }: any) =>
++			order(
++				db.sessions.filter((r) => match(r, where)),
++				orderBy,
++			)
++				.slice(0, take ?? 1e9)
++				.map((s) => ({
++					...s,
++					_count: {
++						messages: db.messages.filter((m) => m.sessionId === s.id).length,
++					},
++				})),
++		create: async ({ data }: any) => {
++			const row = {
++				id: id(),
++				createdAt: now(),
++				updatedAt: now(),
++				title: null,
++				...data,
++			};
++			db.sessions.push(row);
++			return row;
++		},
++		update: async ({ where, data }: any) =>
++			Object.assign(
++				db.sessions.find((s) => s.id === where.id),
++				data,
++			),
++	},
++	chatMessage: {
++		create: async ({ data }: any) => {
++			const row = {
++				id: id(),
++				createdAt: now(),
++				sopId: null,
++				route: null,
++				sources: null,
++				latencyMs: null,
++				...data,
++			};
++			db.messages.push(row);
++			return row;
++		},
++		findMany: async ({ where, orderBy }: any) =>
++			order(
++				db.messages.filter((r) => match(r, where)),
++				orderBy,
++			),
++	},
++};
++mock.module("@backend/db/index.ts", () => ({ Prisma: fakePrisma }));
++
++// ---------------------------------------------------------------- surat tiruan
++const LETTER = {
++	id: "L-1",
++	letterType: { name: "AK006", description: "Surat Pernyataan Masih Kuliah" },
++	status: "IN_PROGRESS",
++	currentStep: 2,
++	letterNumber: null,
++	createdAt: new Date("2026-12-03T02:00:00Z"),
++	updatedAt: new Date(),
++	approvalSteps: [
++		{ stepNumber: 0, status: "APPROVED" },
++		{ stepNumber: 1, status: "APPROVED" },
++		{ stepNumber: 2, status: "PENDING" },
++	],
++};
++mock.module(
++	"@backend/services/database_models/letterInstance.service.ts",
++	() => ({
++		LetterInstanceService: {
++			getByCreator: async (userId: string) =>
++				userId === "mhs" ? [LETTER] : [],
++			getTimeline: async (letterId: string) => ({
++				letterId,
++				timeline: [{ step: 2, role: "Manajer TU", isCurrent: true }],
++			}),
++		},
++	}),
++);
++
++// ---------------------------------------------------------------- autentikasi tiruan (header x-test-user)
++const ROLES: Record<string, string[]> = {
++	mhs: ["mahasiswa"],
++	lain: ["mahasiswa"],
++	admin: ["superadmin"],
++};
++const fakeAuth = new Elysia({ name: "auth" })
++	.resolve(({ status, request: { headers } }) => {
++		const uid = headers.get("x-test-user");
++		if (!uid) return status(401);
++		return { user: { id: uid, name: uid }, session: { id: `s-${uid}` } };
++	})
++	.macro({
++		role: ({ requiredRole }: { requiredRole: string }) => ({
++			async resolve({ status, user }: any) {
++				if (!(ROLES[user.id] ?? []).includes(requiredRole)) {
++					return status(403, {
++						error: "Forbidden",
++						message: `Role '${requiredRole}' required`,
++					});
++				}
++				return { user };
++			},
++		}),
++	})
++	.as("scoped");
++mock.module("@backend/middlewares/auth.ts", () => ({
++	authGuardPlugin: fakeAuth,
++	requireRole: (role: string) => ({ role: { requiredRole: role } }),
++}));
++
++let app: Elysia<any>;
++beforeAll(async () => {
++	const chat = (await import("../src/routes/chat.ts")).default;
++	const internal = (await import("../src/routes/internal/letters.ts")).default;
++	app = new Elysia()
++		.group("/chat", (a) => a.use(chat))
++		.group("/internal/letters", (a) => a.use(internal));
++});
++afterAll(() => rag.stop(true));
++
++const call = (
++	path: string,
++	init: {
++		method?: string;
++		user?: string;
++		body?: unknown;
++		headers?: Record<string, string>;
++	} = {},
++) =>
++	app.handle(
++		new Request(`http://localhost${path}`, {
++			method: init.method ?? (init.body ? "POST" : "GET"),
++			headers: {
++				"content-type": "application/json",
++				...(init.user ? { "x-test-user": init.user } : {}),
++				...(init.headers ?? {}),
++			},
++			body: init.body ? JSON.stringify(init.body) : undefined,
++		}),
++	);
++
++describe("POST /chat", () => {
++	test("tanpa sesi masuk ditolak 401", async () => {
++		const r = await call("/chat", {
++			body: { message: "bagaimana cara legalisir ijazah?" },
++		});
++		expect(r.status).toBe(401);
++	});
++
++	test("menyimpan pertanyaan + jawaban dan meneruskan user_id dari sesi", async () => {
++		const r = await call("/chat", {
++			user: "mhs",
++			body: { message: "  bagaimana cara legalisir ijazah?  " },
++		});
++		expect(r.status).toBe(200);
++		const { data } = await r.json();
++		expect(data.answer.content).toBe(
++			"jawaban untuk: bagaimana cara legalisir ijazah?",
++		);
++		expect(data.answer.sopId).toBe("SOP_LEGALISIR");
++		expect(data.answer.sources[0].title).toBe("Legalisir Ijazah dan Transkrip");
++		expect(ragCalls.at(-1)).toEqual({
++			path: "/rag/answer",
++			body: {
++				question: "bagaimana cara legalisir ijazah?",
++				user_id: "mhs",
++				session_id: data.sessionId,
++			},
++		});
++		const stored = db.messages.filter((m) => m.sessionId === data.sessionId);
++		expect(stored.map((m) => m.role)).toEqual(["USER", "ASSISTANT"]);
++		expect(stored[1]).toMatchObject({
++			route: "procedure",
++			promptTokens: 900,
++			completionTokens: 120,
++			ragLatencyMs: 4322,
++		});
++		expect(stored[1].latencyMs).toBeGreaterThanOrEqual(0);
++	});
++
++	test("pesan kosong ditolak 422", async () => {
++		expect(
++			(await call("/chat", { user: "mhs", body: { message: "   " } })).status,
++		).toBe(422);
++		expect(
++			(await call("/chat", { user: "mhs", body: { message: "" } })).status,
++		).toBe(422);
++	});
++
++	test("tidak dapat menulis ke sesi milik pengguna lain", async () => {
++		const own = db.sessions.find((s) => s.userId === "mhs");
++		const r = await call("/chat", {
++			user: "lain",
++			body: { message: "halo", sessionId: own.id },
++		});
++		expect(r.status).toBe(404);
++	});
++
++	test("layanan RAG mati -> 503 dan pesan galat tersimpan", async () => {
++		ragMode = "down";
++		const r = await call("/chat", {
++			user: "mhs",
++			body: { message: "cara cuti?" },
++		});
++		ragMode = "ok";
++		expect(r.status).toBe(503);
++		const body = await r.json();
++		expect(db.messages.find((m) => m.id === body.data.messageId)?.route).toBe(
++			"error",
++		);
++	});
++});
++
++describe("GET /chat/history", () => {
++	test("dua pertanyaan dalam satu sesi tampil kembali berurutan", async () => {
++		const first = await (
++			await call("/chat", {
++				user: "lain",
++				body: { message: "pertanyaan satu" },
++			})
++		).json();
++		await call("/chat", {
++			user: "lain",
++			body: { message: "pertanyaan dua", sessionId: first.data.sessionId },
++		});
++		const { data } = await (
++			await call("/chat/history", { user: "lain" })
++		).json();
++		expect(data.session.id).toBe(first.data.sessionId);
++		expect(data.messages.map((m: any) => `${m.role}:${m.content}`)).toEqual([
++			"user:pertanyaan satu",
++			"assistant:jawaban untuk: pertanyaan satu",
++			"user:pertanyaan dua",
++			"assistant:jawaban untuk: pertanyaan dua",
++		]);
++	});
++
++	test("riwayat sesi pengguna lain tidak dapat dibuka", async () => {
++		const other = db.sessions.find((s) => s.userId === "lain");
++		const r = await call(`/chat/history?sessionId=${other.id}`, {
++			user: "mhs",
++		});
++		expect(r.status).toBe(404);
++	});
++
++	test("pengguna baru mendapat riwayat kosong", async () => {
++		const { data } = await (
++			await call("/chat/history", { user: "baru" })
++		).json();
++		expect(data).toEqual({ session: null, messages: [] });
++	});
++
++	test("daftar sesi hanya milik pengguna", async () => {
++		const { data } = await (
++			await call("/chat/sessions", { user: "lain" })
++		).json();
++		expect(data.length).toBe(1);
++		expect(data[0].messageCount).toBe(4);
++	});
++});
++
++describe("POST /chat/reindex", () => {
++	test("non-admin ditolak 403", async () => {
++		expect(
++			(await call("/chat/reindex", { user: "mhs", body: {} })).status,
++		).toBe(403);
++	});
++
++	test("superadmin meneruskan alias ke /rag/reindex", async () => {
++		const r = await call("/chat/reindex", {
++			user: "admin",
++			body: { aliases: { SOP_LEGALISIR: ["legalisasi"] } },
++		});
++		expect(r.status).toBe(200);
++		expect(ragCalls.at(-1)).toEqual({
++			path: "/rag/reindex",
++			body: { aliases: { SOP_LEGALISIR: ["legalisasi"] } },
++		});
++	});
++});
++
++describe("GET /internal/letters/status", () => {
++	test("tanpa token layanan ditolak 401", async () => {
++		expect((await call("/internal/letters/status?userId=mhs")).status).toBe(
++			401,
++		);
++		expect(
++			(
++				await call("/internal/letters/status?userId=mhs", {
++					headers: { "x-service-token": "salah" },
++				})
++			).status,
++		).toBe(401);
++	});
++
++	test("mengembalikan surat milik userId beserta linimasa", async () => {
++		const r = await call("/internal/letters/status?userId=mhs", {
++			headers: { "x-service-token": "tok-uji" },
++		});
++		const { data } = await r.json();
++		expect(data).toHaveLength(1);
++		expect(data[0]).toMatchObject({
++			id: "L-1",
++			letterType: "AK006",
++			status: "IN_PROGRESS",
++			currentStep: 2,
++		});
++		expect(data[0].timeline[0].role).toBe("Manajer TU");
++	});
++
++	test("pengguna tanpa surat mendapat daftar kosong", async () => {
++		const r = await call("/internal/letters/status?userId=lain", {
++			headers: { "x-service-token": "tok-uji" },
++		});
++		expect((await r.json()).data).toEqual([]);
++	});
++});
+-- 
+2.43.0
+
