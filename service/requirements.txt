@@ -1,0 +1,5 @@
+# Tambahan untuk layanan chatbot (di atas requirements-mac.txt / requirements.txt)
+fastapi>=0.115,<0.120
+langgraph>=0.6,<0.7
+uvicorn>=0.30
+httpx>=0.27
